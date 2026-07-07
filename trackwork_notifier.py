@@ -3,6 +3,7 @@ import sys
 import argparse
 from datetime import datetime
 from dotenv import load_dotenv
+from zoneinfo import ZoneInfo
 import requests
 
 load_dotenv()
@@ -14,7 +15,35 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC")
 TRIP_URL = "https://api.transport.nsw.gov.au/v1/tp/trip"
 STOPFINDER_URL = "https://api.transport.nsw.gov.au/v1/tp/stop_finder"
 
+SYDNEY_TZ = ZoneInfo("Australia/Sydney")
 
+# ----------------------------------------------------------------------
+# CONFIG - fill these in, or set as environment variables of the same name
+# ----------------------------------------------------------------------
+load_dotenv()
+API_KEY = os.environ.get("TFNSW_API_KEY")
+ORIGIN_STOP_ID = os.environ.get("ORIGIN_STOP_ID")
+DEST_STOP_ID = os.environ.get("DEST_STOP_ID")
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC")
+
+TRIP_URL = "https://api.transport.nsw.gov.au/v1/tp/trip"
+STOPFINDER_URL = "https://api.transport.nsw.gov.au/v1/tp/stop_finder"
+
+
+def is_near_target_time(target_hour: int, target_minute: int, window_minutes: int = 20) -> bool:
+    """
+    Returns True if the current time in Sydney is within `window_minutes`
+    of target_hour:target_minute. Used so that scheduled runs (e.g. from
+    GitHub Actions, where cron is UTC and can drift a few minutes) only
+    actually notify around the intended local time, regardless of
+    daylight saving.
+    """
+    now = datetime.now(SYDNEY_TZ)
+    target = now.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
+    diff_minutes = abs((now - target).total_seconds()) / 60
+    return diff_minutes <= window_minutes
+ 
+ 
 def api_headers():
     return {
         "Authorization": f"apikey {API_KEY}",
@@ -113,6 +142,13 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Print raw alerts found without sending a notification")
     parser.add_argument("--simulate", action="store_true",
                          help="Skip the TfNSW API and pretend a delay was found, to test notification delivery end-to-end")
+    parser.add_argument("--scheduled", action="store_true",
+                         help="Only proceed if current Sydney time is near --target-time (used by GitHub Actions "
+                              "so an off-schedule or drifted cron trigger doesn't send a notification at the wrong time)")
+    parser.add_argument("--target-time", default="17:30",
+                         help="HH:MM in Sydney time that --scheduled checks against (default 17:30)")
+    parser.add_argument("--window-minutes", type=int, default=20,
+                         help="How many minutes either side of --target-time counts as 'near' (default 20)")
     args = parser.parse_args()
 
     if args.find_stop:
@@ -120,6 +156,12 @@ def main():
             sys.exit("Set TFNSW_API_KEY first (in .env or as an environment variable).")
         find_stop(args.find_stop)
         return
+
+    if args.scheduled:
+        target_hour, target_minute = (int(x) for x in args.target_time.split(":"))
+        if not is_near_target_time(target_hour, target_minute, args.window_minutes):
+            print(f"Not within {args.window_minutes} min of {args.target_time} Sydney time, skipping this run.")
+            return
 
     if args.simulate:
         alerts = ["[T1 North Shore Line] TEST ALERT - simulated trackwork between your stations"]
@@ -151,11 +193,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-# ----------------------------------------------------------------------
-# SCHEDULING
-# ----------------------------------------------------------------------
-# Locally with cron (Linux/Mac), every 10 minutes on weekday afternoons:
-#   */10 16-19 * * 1-5  /usr/bin/python3 /path/to/trackwork_notifier.py
-#
-# Or run it for free in the cloud with GitHub Actions - see the
-# accompanying .github/workflows/check.yml if you'd like that set up.
